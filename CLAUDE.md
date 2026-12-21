@@ -4,9 +4,11 @@ A configurable parser for Lisp-like languages: s-expressions plus
 multi-character enclosers, operators that take arguments on the left and/or
 right, and per-context rules (strings, comments). Its main consumer is the
 easl shader language (`../easl`, see `src/parse.rs` there for `EaslSyntax`).
-easl depends on this crate through its **GitHub URL**, so easl only sees
-changes here once they're pushed (or after a local `[patch]`/path override in
-easl's `Cargo.toml`).
+easl depends on this crate from **crates.io**, so easl only sees changes
+here once they're published. To try them in easl first, build a scratch copy
+of easl (or of `../easl_cli`) with a
+`[patch.crates-io] fsexp = { path = "<this repo>" }` section, rather than
+editing easl's `Cargo.toml`.
 
 ## Build & test
 
@@ -29,6 +31,11 @@ uses edition 2024 features, including `if let ... && let ...` chains.
 - `src/parse.rs`: `Parse`, the single-pass scanner that reads one top-level
   form. The main loop is `Parse::complete`, which relies on local macros
   (`finish_terminal!`, `skip_bytes!`, `close_ast_and_maybe_return!`, ...).
+  Imbalance errors carry a `RelatedPosition` when the parser knows another
+  place that helps find the mistake: a mismatched closer points at the
+  opener it found still open, and a never-closed encloser at the first form
+  inside it that starts a line (where its closer probably belongs).
+  `ParseError::describe` shows both places.
 - `src/parser.rs`: `Parser`, the public driver. It runs `Parse` repeatedly
   and keeps enough top-level forms buffered for operators that take left
   arguments (`Context::lookahead`).

@@ -12,6 +12,9 @@ pub use ast::InvalidTreePath;
 pub use ast::SyntaxTree;
 pub use document::DocumentSyntaxTree;
 pub use parse::ParseError;
+pub use parse::ParseErrorKind;
+pub use parse::RelatedPosition;
+pub use parse::RelatedPositionKind;
 pub use parser::Parser;
 pub use syntax::Context;
 pub use syntax::ContextId;
@@ -35,6 +38,7 @@ pub fn standard_whitespace_chars() -> Vec<String> {
 mod core_tests {
   use crate::{
     Ast, DocumentSyntaxTree, EncloserOrOperator, ParseError, Parser,
+    RelatedPosition, RelatedPositionKind,
     ast::Sexp,
     diff::{AstDiff, AstSource},
     document::{
@@ -211,9 +215,59 @@ mod core_tests {
         ])),
         vec![ParseError {
           kind: ParseErrorKind::EndOfTextWithOpenEncloser("(".to_string()),
-          pos: 0..1
+          pos: 0..1,
+          related: None,
         }]
       )
+    );
+  }
+
+  /// A never-closed encloser points at the first form inside it that
+  /// starts a line, where its closer probably belongs: here `(g`, swallowed
+  /// into `(f`, whose first line it points at. A form indented inside it
+  /// doesn't count.
+  #[test]
+  fn unclosed_list_points_at_a_form_starting_a_line() {
+    let (_, errors) = Parser::new(SexpSyntax, "(f a\n  (b c)\n(g\n  x)\n(h)")
+      .read_all_as_sexps();
+    assert_eq!(
+      errors,
+      vec![ParseError {
+        kind: ParseErrorKind::EndOfTextWithOpenEncloser("(".to_string()),
+        pos: 0..1,
+        related: Some(RelatedPosition {
+          pos: 13..15,
+          kind: RelatedPositionKind::StartsLineInside("(".to_string()),
+        }),
+      }]
+    );
+  }
+
+  /// With no form starting a line inside it, there's nothing to point at.
+  #[test]
+  fn unclosed_list_with_only_indented_forms() {
+    let (_, errors) =
+      Parser::new(SexpSyntax, "(f a\n  (b c)\n  d").read_all_as_sexps();
+    assert_eq!(
+      errors,
+      vec![ParseError {
+        kind: ParseErrorKind::EndOfTextWithOpenEncloser("(".to_string()),
+        pos: 0..1,
+        related: None,
+      }]
+    );
+  }
+
+  /// A mismatched closer's error is described with the opener it found
+  /// still open.
+  #[test]
+  fn mismatched_closer_describes_the_open_encloser() {
+    let text = "(f [a b)\n  c)";
+    let document = Document::from_text_with_syntax(multi_bracket_graph(), text);
+    assert_eq!(
+      document.parsing_failures[0].describe(&document, text),
+      "1 | (f [a b)\n           ^\nEncountered unmatched closer \")\"\n\n\
+       1 | (f [a b)\n       ^\nThe \"[\" opened here is still open"
     );
   }
 
@@ -283,11 +337,19 @@ mod core_tests {
         vec![
           ParseError {
             kind: ParseErrorKind::UnexpectedCloser(")".to_string()),
-            pos: 2..3
+            pos: 2..3,
+            related: Some(RelatedPosition {
+              pos: 1..2,
+              kind: RelatedPositionKind::StillOpen("[".to_string()),
+            }),
           },
           ParseError {
             kind: ParseErrorKind::UnexpectedCloser("]".to_string()),
-            pos: 3..4
+            pos: 3..4,
+            related: Some(RelatedPosition {
+              pos: 0..1,
+              kind: RelatedPositionKind::StillOpen("(".to_string()),
+            }),
           }
         ]
       )
@@ -303,11 +365,13 @@ mod core_tests {
         vec![
           ParseError {
             kind: ParseErrorKind::UnexpectedCloser(")".to_string()),
-            pos: 1..2
+            pos: 1..2,
+            related: None,
           },
           ParseError {
             kind: ParseErrorKind::UnexpectedCloser("]".to_string()),
-            pos: 6..7
+            pos: 6..7,
+            related: None,
           }
         ]
       )
@@ -434,7 +498,8 @@ mod core_tests {
         ])])),
         vec![ParseError {
           kind: ParseErrorKind::OperatorMissingLeftArgument("+".to_string()),
-          pos: 1..2
+          pos: 1..2,
+          related: None,
         }]
       )
     );
@@ -451,7 +516,8 @@ mod core_tests {
         ])])),
         vec![ParseError {
           kind: ParseErrorKind::OperatorMissingRightArgument("+".to_string()),
-          pos: 2..3
+          pos: 2..3,
+          related: None,
         }]
       )
     );
@@ -465,7 +531,8 @@ mod core_tests {
         Some(inner(vec![leaf("PLUS".to_string()), leaf("1".to_string())])),
         vec![ParseError {
           kind: ParseErrorKind::OperatorMissingRightArgument("+".to_string()),
-          pos: 1..2
+          pos: 1..2,
+          related: None,
         }]
       )
     );
@@ -851,7 +918,8 @@ mod core_tests {
         ],
         vec![ParseError {
           kind: ParseErrorKind::EndOfTextWithOpenEncloser("(".to_string()),
-          pos: 8..9
+          pos: 8..9,
+          related: None,
         }]
       )
     );
@@ -2011,7 +2079,11 @@ mod core_tests {
         ],
         vec![ParseError {
           kind: ParseErrorKind::UnexpectedCloser("]".to_string()),
-          pos: 5..6
+          pos: 5..6,
+          related: Some(RelatedPosition {
+            pos: 1..2,
+            kind: RelatedPositionKind::StillOpen("(".to_string()),
+          }),
         }]
       )
     );
@@ -2041,11 +2113,13 @@ mod core_tests {
         vec![
           ParseError {
             kind: ParseErrorKind::OperatorMissingRightArgument("~".to_string()),
-            pos: 3..4
+            pos: 3..4,
+            related: None,
           },
           ParseError {
             kind: ParseErrorKind::OperatorMissingRightArgument("@".to_string()),
-            pos: 1..2
+            pos: 1..2,
+            related: None,
           }
         ]
       )
@@ -2064,11 +2138,16 @@ mod core_tests {
         vec![
           ParseError {
             kind: ParseErrorKind::UnexpectedCloser("]".to_string()),
-            pos: 2..3
+            pos: 2..3,
+            related: Some(RelatedPosition {
+              pos: 0..1,
+              kind: RelatedPositionKind::StillOpen("(".to_string()),
+            }),
           },
           ParseError {
             kind: ParseErrorKind::OperatorMissingRightArgument("~".to_string()),
-            pos: 1..2
+            pos: 1..2,
+            related: None,
           }
         ]
       )
@@ -2086,7 +2165,8 @@ mod core_tests {
         ])],
         vec![ParseError {
           kind: ParseErrorKind::UnexpectedCloser("]".to_string()),
-          pos: 1..2
+          pos: 1..2,
+          related: None,
         }]
       )
     );

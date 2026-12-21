@@ -41,6 +41,42 @@ impl Display for ParseErrorKind {
 pub struct ParseError {
   pub pos: Range<usize>,
   pub kind: ParseErrorKind,
+  /// Another place in the text that helps find the mistake, when the
+  /// parser knows one.
+  pub related: Option<RelatedPosition>,
+}
+
+/// A place an imbalance error points to besides where it was found.
+#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+pub struct RelatedPosition {
+  pub pos: Range<usize>,
+  pub kind: RelatedPositionKind,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+pub enum RelatedPositionKind {
+  /// The opener a mismatched closer found still open: the closer it awaits
+  /// is missing, or the mismatched closer is one too many.
+  StillOpen(String),
+  /// The first form inside a never-closed encloser that starts at the
+  /// beginning of a line, where a top-level form usually starts: the
+  /// encloser's closer is probably missing before it.
+  StartsLineInside(String),
+}
+
+impl Display for RelatedPositionKind {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      RelatedPositionKind::StillOpen(opener) => {
+        write!(f, "The \"{opener}\" opened here is still open")
+      }
+      RelatedPositionKind::StartsLineInside(opener) => write!(
+        f,
+        "This form starts a line but is inside the unclosed \"{opener}\"; \
+         is a closer missing before it?"
+      ),
+    }
+  }
 }
 
 impl ParseError {
@@ -49,9 +85,17 @@ impl ParseError {
     document: &Document<impl Syntax>,
     text: &str,
   ) -> String {
-    document.describe_document_position(self.pos.clone(), text)
+    let mut description = document
+      .describe_document_position(self.pos.clone(), text)
       + "\n"
-      + &format!("{}", self.kind)
+      + &format!("{}", self.kind);
+    if let Some(related) = &self.related {
+      description += "\n\n";
+      description +=
+        &document.describe_document_position(related.pos.clone(), text);
+      description += &format!("\n{}", related.kind);
+    }
+    description
   }
 }
 
@@ -139,6 +183,7 @@ impl<'t, 's, S: Syntax> Parse<'t, 's, S> {
               operator.op_str().to_string(),
             ),
             pos: (character_index)..(character_index + operator.op_str().len()),
+            related: None,
           });
           break;
         }
@@ -229,6 +274,51 @@ impl<'t, 's, S: Syntax> Parse<'t, 's, S> {
       )
       .next()
   }
+  /// The innermost open encloser's opener and where it is.
+  fn innermost_open_encloser(&self) -> Option<(Range<usize>, String)> {
+    self.open_asts.iter().rev().find_map(
+      |OpenAst {
+         encloser_or_operator,
+         encloser_or_operator_index,
+         ..
+       }| {
+        if let EncloserOrOperator::Encloser(encloser) = encloser_or_operator {
+          let opener = encloser.opening_encloser_str();
+          Some((
+            *encloser_or_operator_index
+              ..encloser_or_operator_index + opener.len(),
+            opener.to_string(),
+          ))
+        } else {
+          None
+        }
+      },
+    )
+  }
+  /// The first line of the first of `subtrees` (not a comment) that starts
+  /// at the beginning of a line.
+  fn first_line_start_form(
+    &self,
+    subtrees: &[DocumentSyntaxTree<S::E, S::O>],
+  ) -> Option<Range<usize>> {
+    subtrees
+      .iter()
+      .filter(|tree| {
+        !matches!(tree, DocumentSyntaxTree::Inner((_, encloser_or_operator), _)
+          if self
+            .syntax
+            .encloser_or_operator_context(encloser_or_operator)
+            .is_some_and(|ctx| ctx.is_comment()))
+      })
+      .map(|tree| tree.position().start()..tree.position().end())
+      .find(|pos| pos.start > 0 && self.text[..pos.start].ends_with('\n'))
+      .map(|pos| {
+        let line_end = self.text[pos.start..]
+          .find('\n')
+          .map_or(pos.end, |offset| pos.start + offset);
+        pos.start..line_end.min(pos.end)
+      })
+  }
   fn close_unfinished_operators(
     &mut self,
     closing_index: usize,
@@ -246,6 +336,7 @@ impl<'t, 's, S: Syntax> Parse<'t, 's, S> {
         ),
         pos: *encloser_or_operator_index
           ..(encloser_or_operator_index + operator.op_str().len()),
+        related: None,
       });
       self.close_ast(closing_index);
     }
@@ -459,6 +550,12 @@ impl<'t, 's, S: Syntax> Parse<'t, 's, S> {
           errors.push(ParseError {
             kind: ParseErrorKind::UnexpectedCloser(closer.to_string()),
             pos: character_index..(character_index + closer_len),
+            related: self.innermost_open_encloser().map(|(pos, opener)| {
+              RelatedPosition {
+                pos,
+                kind: RelatedPositionKind::StillOpen(opener),
+              }
+            }),
           });
           // A mismatched closer still closes the innermost open encloser. With
           // no encloser open, it's just skipped.
@@ -484,6 +581,7 @@ impl<'t, 's, S: Syntax> Parse<'t, 's, S> {
         let Some(OpenAst {
           encloser_or_operator_index,
           encloser_or_operator,
+          subtrees,
           ..
         }) = self.open_asts.last()
         else {
@@ -491,13 +589,17 @@ impl<'t, 's, S: Syntax> Parse<'t, 's, S> {
         };
         match encloser_or_operator {
           EncloserOrOperator::Encloser(encloser) => {
+            let opener = encloser.opening_encloser_str().to_string();
             errors.push(ParseError {
-              kind: ParseErrorKind::EndOfTextWithOpenEncloser(
-                encloser.opening_encloser_str().to_string(),
-              ),
+              kind: ParseErrorKind::EndOfTextWithOpenEncloser(opener.clone()),
               pos: *encloser_or_operator_index
-                ..encloser_or_operator_index
-                  + encloser.opening_encloser_str().len(),
+                ..encloser_or_operator_index + opener.len(),
+              related: self.first_line_start_form(subtrees).map(|pos| {
+                RelatedPosition {
+                  pos,
+                  kind: RelatedPositionKind::StartsLineInside(opener),
+                }
+              }),
             });
           }
           EncloserOrOperator::Operator(operator) => {
@@ -507,6 +609,7 @@ impl<'t, 's, S: Syntax> Parse<'t, 's, S> {
               ),
               pos: *encloser_or_operator_index
                 ..encloser_or_operator_index + operator.op_str().len(),
+              related: None,
             });
           }
         }
